@@ -35,20 +35,39 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 
 		$order_customer_id = (int)$order_info['customer_id'];
 
-		// Registered customer: Must be logged in and match customer_id
+		// Registered customer: login and customer_id ownership are mandatory.
 		if ($order_customer_id > 0) {
-			return $this->customer->isLogged() && $order_customer_id === (int)$this->customer->getId();
+			return $this->customer->isLogged()
+				&& $order_customer_id === (int)$this->customer->getId();
 		}
 
-		// Guest checkout: Must present the secret order token matching order_id
-		if ($order_customer_id === 0) {
-			if (!empty($enc_order_id)) {
-				$decrypted_id = $this->obj_curl->decrypt($enc_order_id);
-				return $decrypted_id !== false && (int)$decrypted_id === (int)$order_id;
-			}
+		// Guest: public access requires the nonce and encrypted order ID.
+		if ($this->customer->isLogged()) {
+			return false;
 		}
 
-		return false;
+		if (empty($enc_order_id)) {
+			return false;
+		}
+
+		$nonce = isset($this->request->get['nonce'])
+			? (string)$this->request->get['nonce']
+			: (isset($this->request->post['nonce']) ? (string)$this->request->post['nonce'] : '');
+
+		if (!preg_match('/^(?:[a-f0-9]{6}|[a-f0-9]{64})$/', $nonce)) {
+			return false;
+		}
+
+		$decrypted_id = $this->obj_curl->decrypt($enc_order_id);
+		if ($decrypted_id === false || (int)$decrypted_id !== (int)$order_id) {
+			return false;
+		}
+
+		$this->load->model('extension/coinremitter/payment/coinremitter');
+		$coinremitter_order = $this->model_extension_coinremitter_payment_coinremitter->getOrder((int)$order_id);
+		$stored_nonce = !empty($coinremitter_order['access_nonce']) ? (string)$coinremitter_order['access_nonce'] : '';
+
+		return $stored_nonce !== '' && hash_equals($stored_nonce, $nonce);
 	}
 
 	public function detail()
@@ -112,6 +131,7 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 		}
 		$data['order_id'] = $order_id;
 		$data['enc_order_id'] = $enc_order_id;
+		$data['nonce'] = isset($this->request->get['nonce']) ? (string)$this->request->get['nonce'] : '';
 		$data['date_added'] = date($this->language->get('date_format_short'), strtotime($order_info['date_added']));
 		if ($order_info['payment_address_format']) {
 			$format = $order_info['payment_address_format'];
@@ -309,6 +329,7 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 			'msg' => 'Success',
 			'data' => [
 				"enc_order_id" => urlencode($this->obj_curl->encrypt($order_info['order_id'])),
+				"nonce" => isset($this->request->post['nonce']) ? (string)$this->request->post['nonce'] : '',
 				"now_time" => date('Y-m-d, H:i:s'),
 				"coin_symbol" => $order_info['coin_symbol'],
 				"status" => ORDER_STATUS_CODE[$order_info['order_status']],
@@ -571,6 +592,17 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 	}
 
 
+	private function buildInvoiceDetailUrl(array $order_info, bool $js = false): string
+	{
+		$enc_order_id = urlencode($this->obj_curl->encrypt($order_info['order_id']));
+		$query = 'order_id=' . $enc_order_id;
+		if (!empty($order_info['access_nonce'])) {
+			$query .= '&nonce=' . rawurlencode((string)$order_info['access_nonce']);
+		}
+
+		return $this->url->link('extension/coinremitter/module/coinremitter_invoice|detail', $query, $js);
+	}
+
 	private function add_paid_order_history($orderId)
 	{
 
@@ -581,8 +613,7 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 		if (empty($order_info)) {
 			return false;
 		}
-		$enc_order_id = urlencode($this->obj_curl->encrypt($order_info['order_id']));  // order id in encryption format
-		$order_url = $this->url->link('extension/coinremitter/module/coinremitter_invoice|detail&order_id=' . $enc_order_id);
+		$order_url = $this->buildInvoiceDetailUrl($order_info);
 		$transaction_ids = '';
 		$order_info['transaction_meta'] = json_decode($order_info['transaction_meta'], true);
 		foreach ($order_info['transaction_meta'] as $trx) {
@@ -630,8 +661,7 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 
 			$transaction = '<a href="' . $trxData['explorer_url'] . '" target="_blank">' . $trxData['txid'] . '</a> - ' . $trxData['amount'] . ' ' . $order_info['coin_symbol'] . '<br />Date : ' . $trxData['date'] . '<br /><br />';
 
-			$enc_order_id = urlencode($this->obj_curl->encrypt($order_info['order_id']));  // order id in encryption format
-			$order_url = $this->url->link('extension/coinremitter/module/coinremitter_invoice|detail&order_id=' . $enc_order_id);
+			$order_url = $this->buildInvoiceDetailUrl($order_info);
 
 			$comments = '';
 			$comments .= 'Coinremitter Order - <a href="' . $order_url . '" target="_blank">#' . $order_info['order_id'] . '</a><br /><br />';

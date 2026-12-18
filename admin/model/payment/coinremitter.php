@@ -46,12 +46,15 @@ class Coinremitter extends \Opencart\System\Engine\Model
             `order_status` TINYINT NOT NULL DEFAULT 0 COMMENT 'Order status; 0: pending, 1: paid, 2: under paid, 3: over paid, 4: expired, 5: cancelled',
             `transaction_meta` text DEFAULT NULL COMMENT 'Order transactions',
             `expiry_date` datetime DEFAULT NULL COMMENT 'Order expiry date',
+            `access_nonce` varchar(64) DEFAULT NULL COMMENT 'Random public invoice nonce',
             `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Created At Date',
             `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT 'Updated At Date',
             PRIMARY KEY (`id`)
             ) $charset_collate;";
 
         $this->db->query($sql);
+
+        $this->ensureAccessNonceColumn();
 
         $data = array();
         $data['information_description'][1]['title'] = 'Terms & Conditions';
@@ -82,6 +85,73 @@ class Coinremitter extends \Opencart\System\Engine\Model
         $json['information_id'] = $this->model_catalog_information->addInformation($data);
 
         $this->migrateWallets();
+        $this->migrateOrderNonces();
+    }
+
+    private function ensureAccessNonceColumn(): void
+    {
+        try {
+            $table_name = DB_PREFIX . 'coinremitter_orders';
+            $nonce_query = $this->db->query("SHOW COLUMNS FROM `" . $table_name . "` LIKE 'access_nonce'");
+            if ($nonce_query && $nonce_query->num_rows === 0) {
+                $this->db->query("ALTER TABLE `" . $table_name . "` ADD COLUMN `access_nonce` varchar(64) DEFAULT NULL COMMENT 'Random public invoice nonce'");
+            }
+        } catch (\Throwable $e) {}
+    }
+
+    public function migrateOrderNonces(): void
+    {
+        try {
+            $this->ensureAccessNonceColumn();
+
+            $table_name = DB_PREFIX . 'coinremitter_orders';
+            $query = $this->db->query("SELECT `id`, `order_id` FROM `" . $table_name . "` WHERE `access_nonce` IS NULL OR `access_nonce` = ''");
+            if (!$query || !$query->num_rows) {
+                return;
+            }
+
+            foreach ($query->rows as $row) {
+                $nonce = bin2hex(random_bytes(3));
+                $this->db->query("UPDATE `" . $table_name . "` SET `access_nonce` = '" . $this->db->escape($nonce) . "' WHERE `id` = '" . (int)$row['id'] . "'");
+                $this->appendNonceToOrderHistory((int)$row['order_id'], $nonce);
+            }
+
+            if (isset($this->cache)) {
+                $this->cache->delete('coinremitter_orders');
+            }
+        } catch (\Throwable $e) {}
+    }
+
+    private function appendNonceToOrderHistory(int $order_id, string $nonce): void
+    {
+        if ($order_id <= 0 || $nonce === '') {
+            return;
+        }
+
+        $history_table = DB_PREFIX . 'order_history';
+        $histories = $this->db->query("SELECT `order_history_id`, `comment` FROM `" . $history_table . "` WHERE `order_id` = '" . (int)$order_id . "' AND `comment` LIKE '%coinremitter_invoice|detail%' AND `comment` NOT LIKE '%nonce=%'");
+        if (!$histories || !$histories->num_rows) {
+            return;
+        }
+
+        foreach ($histories->rows as $history) {
+            $updated_comment = preg_replace_callback(
+                '/(href=["\'][^"\']*coinremitter_invoice\|detail[^"\']*)(["\'])/i',
+                function (array $matches) use ($nonce): string {
+                    $url = $matches[1];
+                    if (stripos($url, 'nonce=') !== false) {
+                        return $matches[0];
+                    }
+                    $sep = (strpos($url, '&amp;') !== false) ? '&amp;' : '&';
+                    return $url . $sep . 'nonce=' . rawurlencode($nonce) . $matches[2];
+                },
+                (string)$history['comment']
+            );
+
+            if ($updated_comment !== null && $updated_comment !== $history['comment']) {
+                $this->db->query("UPDATE `" . $history_table . "` SET `comment` = '" . $this->db->escape($updated_comment) . "' WHERE `order_history_id` = '" . (int)$history['order_history_id'] . "'");
+            }
+        }
     }
 
     public function migrateWallets(): void

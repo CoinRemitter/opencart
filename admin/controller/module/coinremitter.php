@@ -444,6 +444,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 
 		$this->load->model('extension/coinremitter/payment/coinremitter');
 		$this->model_extension_coinremitter_payment_coinremitter->migrateWallets();
+		$this->model_extension_coinremitter_payment_coinremitter->migrateOrderNonces();
 
 		/*** This is to get filtered wallets ***/
 		$results = $this->model_extension_coinremitter_module_coinremitter->getWallets($filter_data);
@@ -596,6 +597,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 		if (isset($this->request->get['id'])) {
 			$this->load->model('extension/coinremitter/payment/coinremitter');
 			$this->model_extension_coinremitter_payment_coinremitter->migrateWallets();
+			$this->model_extension_coinremitter_payment_coinremitter->migrateOrderNonces();
 
 			// load coinremitter library
 			$this->load->model('extension/coinremitter/payment/coinremitter_api');

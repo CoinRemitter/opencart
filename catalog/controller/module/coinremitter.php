@@ -193,6 +193,17 @@ class Coinremitter extends \Opencart\System\Engine\Controller {
 	}
 
 
+	private function buildInvoiceDetailUrl(array $order_info, bool $js = false): string
+	{
+		$enc_order_id = urlencode($this->obj_curl->encrypt($order_info['order_id']));
+		$query = 'order_id=' . $enc_order_id;
+		if (!empty($order_info['access_nonce'])) {
+			$query .= '&nonce=' . rawurlencode((string)$order_info['access_nonce']);
+		}
+
+		return $this->url->link('extension/coinremitter/module/coinremitter_invoice|detail', $query, $js);
+	}
+
 	private function getOrderSuccessComments($getTrxByAddData=[],$order_info=[]){
 		$comments = '';
 		if(empty($getTrxByAddData) || empty($order_info)){
@@ -213,8 +224,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller {
 		$pending = number_format($order_info['crp_amount'] - $total_paid,8,'.','');
         $total_amount = $order_info['crp_amount'];
 
-        $enc_order_id = urlencode($this->obj_curl->encrypt($order_info['order_id']));  // order id in encryption format
-        $order_url = $this->url->link('extension/coinremitter/module/coinremitter_invoice|detail&order_id='.$enc_order_id);
+        $order_url = $this->buildInvoiceDetailUrl($order_info);
 		
 
         $comments .= 'Coinremitter Order - <a href="'.$order_url.'" target="_blank">#'.$order_info['order_id'].'</a> '.$order_info['status'].' <br /><br />';
@@ -286,8 +296,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller {
 		if (empty($order_info)) {
 			return false;
 		}
-		$enc_order_id = urlencode($this->obj_curl->encrypt($order_info['order_id']));  // order id in encryption format
-		$order_url = $this->url->link('extension/coinremitter/module/coinremitter_invoice|detail&order_id=' . $enc_order_id);
+		$order_url = $this->buildInvoiceDetailUrl($order_info);
 		$transaction_ids = '';
 		$order_info['transaction_meta'] = json_decode($order_info['transaction_meta'], true);
 		foreach ($order_info['transaction_meta'] as $trx) {

@@ -74,10 +74,11 @@ function dateTimer() {
 function check_payment_history() {
 	var address = $('#address').val();
 	var enc_order_id = $('#enc_order_id').val();
+	var nonce = $('#nonce').val();
 	$.ajax({
 		url: 'index.php?route=extension/coinremitter/module/coinremitter_invoice|check_payment',
 		type: 'post',
-		data: { address: address, enc_order_id: enc_order_id },
+		data: { address: address, enc_order_id: enc_order_id, nonce: nonce },
 		success: function (res) {
 			if (res.flag == 1) {
 				var res_data = res.data;
@@ -86,7 +87,7 @@ function check_payment_history() {
 				$("#pending-amt").text(res_data.pending_amount + " " + res_data.coin_symbol);
 				if (res_data.status_code == ORDER_STATUS.paid || res_data.status_code == ORDER_STATUS.over_paid) {
 					clearInterval(check_payment_interval);
-					window.location.replace("index.php?route=extension/coinremitter/module/coinremitter_invoice|success&order_id=" + enc_order_id);
+					window.location.replace("index.php?route=extension/coinremitter/module/coinremitter_invoice|success&order_id=" + enc_order_id + "&nonce=" + encodeURIComponent(res_data.nonce));
 				} else {
 					if (res_data.status_code == ORDER_STATUS.expired) {
 						clearInterval(check_payment_interval);
@@ -152,7 +153,8 @@ function check_payment_history() {
 }
 
 function funExpire(enc_order_id) {
-	window.location.replace("index.php?route=extension/coinremitter/module/coinremitter_invoice|expired&order_id=" + enc_order_id);
+	var nonce = $('#nonce').val();
+	window.location.replace("index.php?route=extension/coinremitter/module/coinremitter_invoice|expired&order_id=" + enc_order_id + "&nonce=" + encodeURIComponent(nonce));
 }
 
 

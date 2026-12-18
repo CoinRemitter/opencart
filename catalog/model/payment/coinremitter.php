@@ -70,11 +70,26 @@ class Coinremitter extends \Opencart\System\Engine\Model
 	/** addOrder method is to add order detail which is called from controller like $this->model_extension_payment_coinremitter->addOrder($order_data);. Data is inserted in the oc_coinremitter_orders table and cache is cleared for the coinremitter_orders variable ***/
 	public function addOrder($data)
 	{
-		$this->db->query("INSERT INTO " . DB_PREFIX . "coinremitter_orders SET order_id = '" . $this->db->escape($data['order_id']) . "', user_id = '" . $this->db->escape($data['user_id']) . "', coin_symbol = '" . $this->db->escape($data['coin_symbol']) . "', coin_name = '" . $this->db->escape($data['coin_name']) . "', crypto_amount = '" . $this->db->escape($data['crypto_amount']) . "', fiat_amount = '" . $this->db->escape($data['fiat_amount']) . "', fiat_symbol = '" . $this->db->escape($data['fiat_symbol']) . "', payment_address = '" . $this->db->escape($data['payment_address']) . "', expiry_date = '" . $this->db->escape($data['expiry_date']) . "', qr_code = '" . $this->db->escape($data['qr_code']) . "'");
+		$this->ensureAccessNonceColumn();
+
+		$access_nonce = !empty($data['access_nonce']) ? (string)$data['access_nonce'] : '';
+
+		$this->db->query("INSERT INTO " . DB_PREFIX . "coinremitter_orders SET order_id = '" . $this->db->escape($data['order_id']) . "', user_id = '" . $this->db->escape($data['user_id']) . "', coin_symbol = '" . $this->db->escape($data['coin_symbol']) . "', coin_name = '" . $this->db->escape($data['coin_name']) . "', crypto_amount = '" . $this->db->escape($data['crypto_amount']) . "', fiat_amount = '" . $this->db->escape($data['fiat_amount']) . "', fiat_symbol = '" . $this->db->escape($data['fiat_symbol']) . "', payment_address = '" . $this->db->escape($data['payment_address']) . "', expiry_date = '" . $this->db->escape($data['expiry_date']) . "', qr_code = '" . $this->db->escape($data['qr_code']) . "', access_nonce = '" . $this->db->escape($access_nonce) . "'");
 		$last_inserted_id = $this->db->getLastId();
 
 		$this->cache->delete('coinremitter_orders');
 		return $last_inserted_id;
+	}
+
+	private function ensureAccessNonceColumn()
+	{
+		try {
+			$table_name = DB_PREFIX . 'coinremitter_orders';
+			$nonce_query = $this->db->query("SHOW COLUMNS FROM `" . $table_name . "` LIKE 'access_nonce'");
+			if ($nonce_query && $nonce_query->num_rows === 0) {
+				$this->db->query("ALTER TABLE `" . $table_name . "` ADD COLUMN `access_nonce` varchar(64) DEFAULT NULL COMMENT 'Random public invoice nonce'");
+			}
+		} catch (\Throwable $e) {}
 	}
 
 	/** getOrder method is to retrieve the order data which is called from controller like $order_detail = $this->model_extension_payment_coinremitter->getOrder($order_id);.Only one order with that order_id is returned  ***/
