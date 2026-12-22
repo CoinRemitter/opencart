@@ -324,6 +324,12 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 			$expire_on = date('M d, Y H:i:s', strtotime($order_info['expiry_date']));
 		}
 		$order_info['transaction_meta'] = $order_info['transaction_meta'] ? json_decode($order_info['transaction_meta'], true) : [];
+		$order_cart = $this->model_checkout_order->getOrder((int)$order_info['order_id']);
+		$isOrderCanceled = empty($order_cart)
+			|| (int)($order_cart['order_status_id'] ?? 0) === 7
+			|| in_array(strtolower((string)($order_cart['order_status'] ?? '')), ['canceled', 'cancelled'], true);
+
+		$effectiveStatus = $isOrderCanceled ? ORDER_STATUS['cancelled'] : $order_info['order_status'];
 		$returnData = array(
 			'flag' => 1,
 			'msg' => 'Success',
@@ -332,15 +338,15 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 				"nonce" => isset($this->request->post['nonce']) ? (string)$this->request->post['nonce'] : '',
 				"now_time" => date('Y-m-d, H:i:s'),
 				"coin_symbol" => $order_info['coin_symbol'],
-				"status" => ORDER_STATUS_CODE[$order_info['order_status']],
-				"status_code" => $order_info['order_status'],
+				"status" => ORDER_STATUS_CODE[$effectiveStatus],
+				"status_code" => $effectiveStatus,
 				"transactions" => $order_info['transaction_meta'],
 				"paid_amount" => number_format($order_info['paid_crypto_amount'], 8, '.', ''),
 				"pending_amount" => number_format($pendingCryptoAmount, 8, '.', ''),
 				"expire_on" => $expire_on,
 			]
 		);
-		if ($order_info['order_status'] != ORDER_STATUS['pending'] && $order_info['order_status'] != ORDER_STATUS['under_paid']) {
+		if ($isOrderCanceled || ($order_info['order_status'] != ORDER_STATUS['pending'] && $order_info['order_status'] != ORDER_STATUS['under_paid'])) {
 			$this->response->addHeader('Content-Type: application/json');
 			$this->response->setOutput(json_encode($returnData));
 			return false;
@@ -370,24 +376,24 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 		$trxByAddressData = $getTransactionByAddressRes['data'];
 		$allTrx = $trxByAddressData['transactions'];
 
-		if (empty($allTrx)) {
-			if (
-				$order_info['order_status'] == ORDER_STATUS['pending']
-				&& isset($order_info['expiry_date']) && $order_info['expiry_date'] != ''
-				&& time() >= strtotime($order_info['expiry_date'])
-			) {
-				//update payment_status,status as expired
-				$status = 'expired';
-				$this->model_extension_coinremitter_payment_coinremitter->updateOrderStatus($order_info['order_id'], ORDER_STATUS['expired']);
-				$comments = 'Order #' . $order_info['order_id'];
-				$this->model_checkout_order->addHistory($order_info['order_id'], 7, $comments, true);  // 7 = Canceled
-				$returnData['data']['status'] = ORDER_STATUS_CODE[ORDER_STATUS['expired']];
-				$returnData['data']['status_code'] = ORDER_STATUS['expired'];
+		if (
+			$order_info['order_status'] == ORDER_STATUS['pending']
+			&& empty($order_info['transaction_meta'])
+			&& isset($order_info['expiry_date']) && $order_info['expiry_date'] != ''
+			&& time() >= strtotime($order_info['expiry_date'])
+		) {
+			$this->model_extension_coinremitter_payment_coinremitter->updateOrderStatus($order_info['order_id'], ORDER_STATUS['expired']);
+			$comments = 'Order #' . $order_info['order_id'];
+			$this->model_checkout_order->addHistory($order_info['order_id'], 7, $comments, true);  // 7 = Canceled
+			$returnData['data']['status'] = ORDER_STATUS_CODE[ORDER_STATUS['expired']];
+			$returnData['data']['status_code'] = ORDER_STATUS['expired'];
 
-				$this->response->addHeader('Content-Type: application/json');
-				$this->response->setOutput(json_encode($returnData));
-				return false;
-			}
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($returnData));
+			return false;
+		}
+
+		if (empty($allTrx)) {
 			$this->response->addHeader('Content-Type: application/json');
 			$this->response->setOutput(json_encode($returnData));
 			return false;
@@ -495,7 +501,7 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 			return new \Opencart\System\Engine\Action('error/not_found');
 		}
 
-		if ($order_cart['order_status'] == 'Canceled') {
+		if ((int)($order_cart['order_status_id'] ?? 0) === 7 || $order_cart['order_status'] == 'Canceled') {
 			return new \Opencart\System\Engine\Action('checkout/failure');
 		}
 		if (!isset($order_info['expiry_date']) || $order_info['expiry_date'] == null) {
@@ -524,9 +530,7 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 		}
 		if (empty($getTransactionByAddressRes['data']['transactions'])) {
 			//update payment_status,status as expired
-			$status = ORDER_STATUS['expired'];
-			$update_arr = array('order_status' => $status);
-			$this->model_extension_coinremitter_payment_coinremitter->updateOrderStatus($orderId, $update_arr);
+			$this->model_extension_coinremitter_payment_coinremitter->updateOrderStatus($orderId, ORDER_STATUS['expired']);
 
 			/*** Update order history status to canceled, add comment  ***/
 			$comments = 'Order #' . $orderId;
@@ -547,8 +551,9 @@ class CoinremitterInvoice extends \Opencart\System\Engine\Controller
 				}
 			}
 		}
-		$update_arr = array('transaction_meta' => json_encode($trxMeta), 'paid_crypto_amount' => 0, 'paid_fiat_amount' => 0, 'order_status' => $order_info['order_status']);
+		$update_arr = array('transaction_meta' => json_encode($trxMeta), 'paid_crypto_amount' => 0, 'paid_fiat_amount' => 0, 'order_status' => ORDER_STATUS['expired']);
 		$this->model_extension_coinremitter_payment_coinremitter->updateOrder($order_info['order_id'], $update_arr);
+		$this->model_checkout_order->addHistory($orderId, 7, 'Order #' . $orderId, true);  // 7 = Canceled
 		return new \Opencart\System\Engine\Action('checkout/failure');
 	}
 

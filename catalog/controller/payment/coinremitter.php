@@ -290,6 +290,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			$json['msg'] = "Order not found";
 			$this->response->addHeader('Content-Type: application/json');
 			$this->response->setOutput(json_encode($json));
+			return;
 		}
 
 		$order_info['transaction_meta'] = $order_info['transaction_meta'] ? json_decode($order_info['transaction_meta'], true) : [];
@@ -343,6 +344,16 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 		}
 
 		$address = $trx['address'];
+		$isOrderCanceled = (int)($order_cart['order_status_id'] ?? 0) === 7
+			|| in_array(strtolower((string)($order_cart['order_status'] ?? '')), ['canceled', 'cancelled'], true);
+
+		if ($orderStatus != ORDER_STATUS['expired'] && $isOrderCanceled) {
+			$json['msg'] = 'Order has been canceled.';
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+			return;
+		}
+
 		if ($orderStatus == ORDER_STATUS['expired']) {
 			if (
 				isset($order_info['expiry_date'])
@@ -369,7 +380,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 				$this->response->addHeader('Content-Type: application/json');
 				$this->response->setOutput(json_encode($json));
 			}
-		} elseif ($orderStatus != ORDER_STATUS['cancelled'] || $orderStatus != ORDER_STATUS['expired']) {
+		} elseif ($orderStatus != ORDER_STATUS['cancelled'] && $orderStatus != ORDER_STATUS['expired']) {
 			$order_info = $this->model_extension_coinremitter_payment_coinremitter->getOrderByAddress($address);
 			$order_info['transaction_meta'] = $order_info['transaction_meta'] ? json_decode($order_info['transaction_meta'], true) : [];
 			if ($orderStatus == ORDER_STATUS['pending'] && empty($order_info['transaction_meta'])) {
