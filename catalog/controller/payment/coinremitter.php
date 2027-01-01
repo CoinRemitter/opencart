@@ -32,8 +32,15 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 		$this->load->model('extension/coinremitter/payment/coinremitter');
 		$allWallets = $this->model_extension_coinremitter_payment_coinremitter->getAllWallets();
 		$this->load->model('checkout/order');
-		$orderId = $this->session->data['order_id'];
-		$order_cart = $this->model_checkout_order->getOrder($orderId);
+		$orderId = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
+		$order_cart = $orderId ? $this->model_checkout_order->getOrder($orderId) : array();
+		if (empty($order_cart)) {
+			$json['flag'] = 0;
+			$json['msg'] = 'Order not found. Please try again later';
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+			return;
+		}
 		$order_total = 0;
 		if(!isset($order_cart['totals'])){
 			$order_cart['totals'] = $this->model_checkout_order->getTotals($orderId);
@@ -99,8 +106,16 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			$exchange_rate = $wallet_info['exchange_rate_multiplier'];
 
 			$this->load->model('checkout/order');
-			$orderId = $this->session->data['order_id'];
-			$order_cart = $this->model_checkout_order->getOrder($orderId);
+			$orderId = isset($this->session->data['order_id']) ? (int)$this->session->data['order_id'] : 0;
+			$order_cart = $orderId ? $this->model_checkout_order->getOrder($orderId) : array();
+			if (empty($order_cart)) {
+				$json['flag'] = 0;
+				$json['msg'] = 'Order not found. Please try again later';
+				$this->response->addHeader('Content-Type: application/json');
+				$this->response->setOutput(json_encode($json));
+				return;
+			}
+			$originalOrderTotal = (float)$order_cart['total'];
 			$order_total = 0;
 
 			if(!isset($order_cart['totals'])){
@@ -197,12 +212,13 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 				'crypto_amount' => $cryptoAmount,
 				'fiat_symbol' 	=> $fiatSymbol,
 				'fiat_amount' 	=> $amount,
+				'order_total' 	=> $originalOrderTotal,
 				'payment_address' => $address,
 				'qr_code' 		=> $qr_code,
 				'expiry_date'	=> $expire_on
 			);
 
-			$nonce = bin2hex(random_bytes(3));
+			$nonce = bin2hex(random_bytes(16));
 			$order_data['access_nonce'] = $nonce;
 
 			/*** Now, insert detail in `oc_coinremitter_order` ***/
@@ -220,6 +236,18 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			$is_customer_notified = true;
 			$this->model_checkout_order->addHistory($orderId, 1, $comments, $is_customer_notified);
 
+			// Re-verify the OpenCart order total once the order is locked as Pending
+			$fresh = $this->model_checkout_order->getOrder($orderId);
+			if (empty($fresh) || round((float)$fresh['total'], 4) !== round($originalOrderTotal, 4)) {
+				$this->model_extension_coinremitter_payment_coinremitter->updateOrderStatus($orderId, ORDER_STATUS['cancelled']);
+				$this->model_checkout_order->addHistory($orderId, 7, 'Order canceled: order total changed while creating the invoice.', true);
+				$json = array();
+				$json['flag'] = 0;
+				$json['msg'] = 'Order total changed while creating the invoice. Please place your order again.';
+				$this->response->addHeader('Content-Type: application/json');
+				$this->response->setOutput(json_encode($json));
+				return;
+			}
 			$json = array();
 			$json['flag'] = 1;
 			$json['redirect'] = $invoice_url;
@@ -256,7 +284,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			}
 		}
 
-		if (empty($param) || !isset($param['coin_symbol']) || !isset($param['address'])) {
+		if (empty($param) || !isset($param['coin_symbol']) || !isset($param['address']) || !isset($param['id']) || $param['id'] === '') {
 			$this->response->addHeader('Content-Type: application/json');
 			$this->response->setOutput(json_encode($json));
 			return;
@@ -299,6 +327,12 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 		$coinSymbol = $order_info['coin_symbol'];
 
 		$wallet_info = $this->model_extension_coinremitter_payment_coinremitter->getWalletByCoin($coinSymbol);
+		if (empty($wallet_info)) {
+			$json['msg'] = 'Wallet not found.';
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+			return;
+		}
 		$get_trx_params = array(
 			'api_key'	=>	$wallet_info['api_key'],
 			'password'	=>	$wallet_info['password'],
@@ -332,20 +366,25 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			return;
 		}
 
-		$fiat_amount = ($trx['amount'] * $order_info['fiat_amount']) / $order_info['crypto_amount'];
-		$minFiatAmount = $this->currency->convert($wallet_info['minimum_invoice_amount'], $wallet_info['base_fiat_symbol'], $order_info['fiat_symbol']);
-		$minFiatAmount = number_format($minFiatAmount, 2, '.', '');
-		if ($fiat_amount < $minFiatAmount) {
-			$json['flag'] = 1;
-			$json['msg'] = 'Transaction amount less than minimum order amount.';
+		if ((float)$order_info['crypto_amount'] <= 0) {
+			$json['msg'] = 'Invalid order amount.';
 			$this->response->addHeader('Content-Type: application/json');
 			$this->response->setOutput(json_encode($json));
 			return;
 		}
+		// $fiat_amount = ($trx['amount'] * $order_info['fiat_amount']) / $order_info['crypto_amount'];
+		// $minFiatAmount = $this->currency->convert($wallet_info['minimum_invoice_amount'], $wallet_info['base_fiat_symbol'], $order_info['fiat_symbol']);
+		// $minFiatAmount = number_format($minFiatAmount, 2, '.', '');
+		// if ($fiat_amount < $minFiatAmount) {
+		// 	$json['flag'] = 1;
+		// 	$json['msg'] = 'Transaction amount less than minimum order amount.';
+		// 	$this->response->addHeader('Content-Type: application/json');
+		// 	$this->response->setOutput(json_encode($json));
+		// 	return;
+		// }
 
 		$address = $trx['address'];
-		$isOrderCanceled = (int)($order_cart['order_status_id'] ?? 0) === 7
-			|| in_array(strtolower((string)($order_cart['order_status'] ?? '')), ['canceled', 'cancelled'], true);
+		$isOrderCanceled = $this->model_extension_coinremitter_payment_coinremitter->isOpenCartOrderCanceled($order_cart);
 
 		if ($orderStatus != ORDER_STATUS['expired'] && $isOrderCanceled) {
 			$json['msg'] = 'Order has been canceled.';
@@ -354,12 +393,12 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			return;
 		}
 
+		$expireTimestamp = $this->model_extension_coinremitter_payment_coinremitter->getExpiryTimestamp($order_info['expiry_date'] ?? null);
+		$isExpiredByTime = $expireTimestamp > 0 && time() >= $expireTimestamp;
+		$isInvoiceExpirable = $this->model_extension_coinremitter_payment_coinremitter->isInvoiceExpirable($orderStatus);
+
 		if ($orderStatus == ORDER_STATUS['expired']) {
-			if (
-				isset($order_info['expiry_date'])
-				&& time() >= strtotime($order_info['expiry_date'])
-				&& $order_cart['order_status'] == 'Canceled'
-			) {
+			if ($isExpiredByTime && $isOrderCanceled) {
 				$updateOrderRequired = false;
 				$transactionInfo = $this->model_extension_coinremitter_payment_coinremitter->checkTransactionExists($order_info['transaction_meta'], $trx['txid']);
 				if (empty($transactionInfo)) {
@@ -367,54 +406,79 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 					$trxMeta[$trx['txid']] = $trx;
 					$this->add_order_history($order_info['order_id'], $trx);
 				} else {
-					if ($transactionInfo['status_code'] != $trx['status_code']) {
+					if ((int)($transactionInfo['status_code'] ?? 0) != (int)($trx['status_code'] ?? 0)) {
 						$trxMeta[$trx['txid']] = $trx;
 						$updateOrderRequired = true;
 					}
 				}
 				if ($updateOrderRequired) {
-					$update_arr = array('transaction_meta' => json_encode($trxMeta), 'paid_crypto_amount' => 0, 'paid_fiat_amount' => 0, 'order_status' => ORDER_STATUS['expired']);
+					$update_arr = array(
+						'transaction_meta' => json_encode($trxMeta),
+						'paid_crypto_amount' => (float)($order_info['paid_crypto_amount'] ?? 0),
+						'paid_fiat_amount' => (float)($order_info['paid_fiat_amount'] ?? 0),
+						'order_status' => ORDER_STATUS['expired']
+					);
 					$this->model_extension_coinremitter_payment_coinremitter->updateOrder($order_info['order_id'], $update_arr);
 				}
 				$json['msg'] = 'Order has been expired.';
 				$this->response->addHeader('Content-Type: application/json');
 				$this->response->setOutput(json_encode($json));
+				return;
 			}
 		} elseif ($orderStatus != ORDER_STATUS['cancelled'] && $orderStatus != ORDER_STATUS['expired']) {
 			$order_info = $this->model_extension_coinremitter_payment_coinremitter->getOrderByAddress($address);
 			$order_info['transaction_meta'] = $order_info['transaction_meta'] ? json_decode($order_info['transaction_meta'], true) : [];
-			if ($orderStatus == ORDER_STATUS['pending'] && empty($order_info['transaction_meta'])) {
-				if (
-					isset($order_info['expiry_date'])
-					&& time() >= strtotime($order_info['expiry_date'])
-				) {
-					$updateOrderRequired = false;
-					$trx = $getTransaction['data'];
-					$transactionInfo = $this->model_extension_coinremitter_payment_coinremitter->checkTransactionExists($order_info['transaction_meta'], $trx['txid']);
-					if (empty($transactionInfo)) {
-						$updateOrderRequired = true;
+			$trxMeta = is_array($order_info['transaction_meta']) ? $order_info['transaction_meta'] : [];
+			$orderStatus = $order_info['order_status'];
+			$expireTimestamp = $this->model_extension_coinremitter_payment_coinremitter->getExpiryTimestamp($order_info['expiry_date'] ?? null);
+			$isExpiredByTime = $expireTimestamp > 0 && time() >= $expireTimestamp;
+			$isInvoiceExpirable = $this->model_extension_coinremitter_payment_coinremitter->isInvoiceExpirable($orderStatus);
+
+			if ($isInvoiceExpirable && $expireTimestamp > 0 && !$this->model_extension_coinremitter_payment_coinremitter->isTransactionPreExpiry($trx, $expireTimestamp)) {
+				if ($this->model_extension_coinremitter_payment_coinremitter->hasUnconfirmedPreExpiryTransaction($trxMeta, $expireTimestamp)) {
+					$json['flag'] = 1;
+					$json['msg'] = 'Transaction received after invoice expiry.';
+					$this->response->addHeader('Content-Type: application/json');
+					$this->response->setOutput(json_encode($json));
+					return;
+				}
+				$updateOrderRequired = false;
+				$transactionInfo = $this->model_extension_coinremitter_payment_coinremitter->checkTransactionExists($trxMeta, $trx['txid']);
+				if (empty($transactionInfo)) {
+					$updateOrderRequired = true;
+					$trxMeta[$trx['txid']] = $trx;
+					$this->add_order_history($order_info['order_id'], $trx);
+				} else {
+					if ((int)($transactionInfo['status_code'] ?? 0) != (int)($trx['status_code'] ?? 0)) {
 						$trxMeta[$trx['txid']] = $trx;
-						$this->add_order_history($order_info['order_id'], $trx);
-					} else {
-						if ($transactionInfo['status_code'] != $trx['status_code']) {
-							$trxMeta[$trx['txid']] = $trx;
-							$updateOrderRequired = true;
-						}
-					}
-					if ($updateOrderRequired) {
-						$comments = 'Order #' . $orderId;
-						$this->model_checkout_order->addHistory($orderId, 7, $comments, true);  // 7 = Canceled
-						$update_arr = array('transaction_meta' => json_encode($trxMeta), 'paid_crypto_amount' => 0, 'paid_fiat_amount' => 0, 'order_status' => ORDER_STATUS['expired']);
-						$this->model_extension_coinremitter_payment_coinremitter->updateOrder($order_info['order_id'], $update_arr);
-						$json['msg'] = 'Order has been expired.';
-						$this->response->addHeader('Content-Type: application/json');
-						$this->response->setOutput(json_encode($json));
-						return;
+						$updateOrderRequired = true;
 					}
 				}
+				if ($updateOrderRequired || $isExpiredByTime) {
+					$comments = 'Order #' . $orderId;
+					$this->model_checkout_order->addHistory($orderId, 7, $comments, true);  // 7 = Canceled
+					$update_arr = array(
+						'transaction_meta' => json_encode($trxMeta),
+						'paid_crypto_amount' => (float)($order_info['paid_crypto_amount'] ?? 0),
+						'paid_fiat_amount' => (float)($order_info['paid_fiat_amount'] ?? 0),
+						'order_status' => ORDER_STATUS['expired']
+					);
+					$this->model_extension_coinremitter_payment_coinremitter->updateOrder($order_info['order_id'], $update_arr);
+				}
+				$json['msg'] = 'Order has been expired.';
+				$this->response->addHeader('Content-Type: application/json');
+				$this->response->setOutput(json_encode($json));
+				return;
 			}
-			$transactionInfo = $this->model_extension_coinremitter_payment_coinremitter->checkTransactionExists($order_info['transaction_meta'], $trx['txid']);
-			$total_paid = $order_info['paid_crypto_amount'];
+
+			$isConfirmed = (isset($trx['status_code']) && (int)$trx['status_code'] === 1)
+				|| (isset($trx['confirmations'], $trx['required_confirmations'])
+					&& (int)$trx['confirmations'] >= (int)$trx['required_confirmations']);
+			if ($isConfirmed) {
+				$trx['status_code'] = 1;
+			}
+
+			$transactionInfo = $this->model_extension_coinremitter_payment_coinremitter->checkTransactionExists($trxMeta, $trx['txid']);
 			$updateOrderRequired = false;
 
 			if (empty($transactionInfo)) {
@@ -422,20 +486,31 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 				$trxMeta[$trx['txid']] = $trx;
 				$this->add_order_history($order_info['order_id'], $trx);
 			} else {
-				if ($transactionInfo['status_code'] == 0 && $trx['confirmations'] >= $trx['required_confirmations']) {
+				if ((int)($transactionInfo['status_code'] ?? 0) === 0 && $isConfirmed) {
 					$trxMeta[$trx['txid']] = $trx;
 					$trxMeta[$trx['txid']]['status_code'] = 1;
 					$updateOrderRequired = true;
 				}
 			}
-			if ($trx['confirmations'] >= $trx['required_confirmations']) {
-				$trxMeta[$trx['txid']]['status_code'] = 1;
-				$total_paid += $trx['amount'];
+
+			$total_paid = 0;
+			foreach ($trxMeta as $metaTrx) {
+				if (!is_array($metaTrx) || (int)($metaTrx['status_code'] ?? 0) !== 1) {
+					continue;
+				}
+				if (isset($metaTrx['type']) && $metaTrx['type'] !== 'receive') {
+					continue;
+				}
+				if ($isInvoiceExpirable && $expireTimestamp > 0 && !$this->model_extension_coinremitter_payment_coinremitter->isTransactionPreExpiry($metaTrx, $expireTimestamp)) {
+					continue;
+				}
+				$total_paid += (float)$metaTrx['amount'];
 			}
+
 			if ($updateOrderRequired) {
 				$truncationValue = $this->currency->convert(TRUNCATION_VALUE, 'USD', $order_info['fiat_symbol']);
 				$truncationValue = number_format($truncationValue, 4, '.', '');
-				$status = ORDER_STATUS['pending'];
+				$status = $orderStatus;
 				$total_fiat_paid = $total_paid * $order_info['fiat_amount'] / $order_info['crypto_amount'];
 				$totalFiatPaidWithTruncation = $total_fiat_paid + $truncationValue;
 				if ($total_paid == $order_info['crypto_amount']) {
@@ -448,15 +523,60 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 						$status = ORDER_STATUS['paid'];
 					}
 				}
+
+				if (
+					$isExpiredByTime
+					&& $this->model_extension_coinremitter_payment_coinremitter->isInvoiceExpirable($status)
+					&& !$this->model_extension_coinremitter_payment_coinremitter->hasUnconfirmedPreExpiryTransaction($trxMeta, $expireTimestamp)
+				) {
+					$update_arr = array(
+						'transaction_meta' => json_encode($trxMeta),
+						'paid_crypto_amount' => $total_paid,
+						'paid_fiat_amount' => $total_fiat_paid,
+						'order_status' => ORDER_STATUS['expired']
+					);
+					$this->model_extension_coinremitter_payment_coinremitter->updateOrder($order_info['order_id'], $update_arr);
+					$this->model_checkout_order->addHistory($orderId, 7, 'Order #' . $orderId, true);  // 7 = Canceled
+					$json['msg'] = 'Order has been expired.';
+					$this->response->addHeader('Content-Type: application/json');
+					$this->response->setOutput(json_encode($json));
+					return;
+				}
+
 				$update_arr = array('transaction_meta' => json_encode($trxMeta), 'paid_crypto_amount' => $total_paid, 'paid_fiat_amount' => $total_fiat_paid, 'order_status' => $status);
 				$this->model_extension_coinremitter_payment_coinremitter->updateOrder($order_info['order_id'], $update_arr);
 				if ($status == ORDER_STATUS['paid'] || $status == ORDER_STATUS['over_paid']) {
 					$this->load->model('checkout/order');
+					$fresh_order = $this->model_checkout_order->getOrder($order_info['order_id']);
+					if (
+						isset($order_info['order_total'])
+						&& $order_info['order_total'] !== null
+						&& $order_info['order_total'] !== ''
+						&& (empty($fresh_order) || round((float)$fresh_order['total'], 4) !== round((float)$order_info['order_total'], 4))
+					) {
+						$json['flag'] = 0;
+						$json['msg'] = 'Order total mismatch.';
+						$this->response->addHeader('Content-Type: application/json');
+						$this->response->setOutput(json_encode($json));
+						return;
+					}
 					$this->add_paid_order_history($order_info['order_id']);
 				}
 
 				$json['flag'] = 1;
 				$json['msg'] = 'success.';
+				$this->response->addHeader('Content-Type: application/json');
+				$this->response->setOutput(json_encode($json));
+				return;
+			}
+			if (
+				$isExpiredByTime
+				&& $isInvoiceExpirable
+				&& !$this->model_extension_coinremitter_payment_coinremitter->hasUnconfirmedPreExpiryTransaction($trxMeta, $expireTimestamp)
+			) {
+				$this->model_extension_coinremitter_payment_coinremitter->updateOrderStatus($order_info['order_id'], ORDER_STATUS['expired']);
+				$this->model_checkout_order->addHistory($orderId, 7, 'Order #' . $orderId, true);  // 7 = Canceled
+				$json['msg'] = 'Order has been expired.';
 				$this->response->addHeader('Content-Type: application/json');
 				$this->response->setOutput(json_encode($json));
 				return;
@@ -497,9 +617,14 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 		}
 		$order_url = $this->buildInvoiceDetailUrl($order_info);
 		$transaction_ids = '';
-		$order_info['transaction_meta'] = json_decode($order_info['transaction_meta'], true);
+		$order_info['transaction_meta'] = $order_info['transaction_meta'] ? json_decode($order_info['transaction_meta'], true) : [];
 		foreach ($order_info['transaction_meta'] as $trx) {
-			$transaction_ids .= '<a href="' . $trx['explorer_url'] . '" target="_blank">' . $trx['txid'] . '</a> - ' . $trx['amount'] . ' ' . $order_info['coin_symbol'] . '<br />Date : ' . $trx['date'] . '<br /><br />';
+			$safe_url = $this->sanitizeExplorerUrl($trx['explorer_url'] ?? '');
+			$safe_txid = htmlspecialchars((string)($trx['txid'] ?? ''), ENT_QUOTES, 'UTF-8');
+			$safe_amount = htmlspecialchars((string)($trx['amount'] ?? ''), ENT_QUOTES, 'UTF-8');
+			$safe_date = htmlspecialchars((string)($trx['date'] ?? ''), ENT_QUOTES, 'UTF-8');
+			$safe_coin = htmlspecialchars((string)$order_info['coin_symbol'], ENT_QUOTES, 'UTF-8');
+			$transaction_ids .= '<a href="' . $safe_url . '" target="_blank" rel="noopener noreferrer">' . $safe_txid . '</a> - ' . $safe_amount . ' ' . $safe_coin . '<br />Date : ' . $safe_date . '<br /><br />';
 		}
 		$total_amount = $order_info['crypto_amount'];
 		$paid_amount = number_format($order_info['paid_crypto_amount'], 8, '.', '');
@@ -541,7 +666,12 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 		}
 		if (!empty($trxData)) {
 
-			$transaction = '<a href="' . $trxData['explorer_url'] . '" target="_blank">' . $trxData['txid'] . '</a> - ' . $trxData['amount'] . ' ' . $order_info['coin_symbol'] . '<br />Date : ' . $trxData['date'] . '<br /><br />';
+			$safe_url = $this->sanitizeExplorerUrl($trxData['explorer_url'] ?? '');
+			$safe_txid = htmlspecialchars((string)($trxData['txid'] ?? ''), ENT_QUOTES, 'UTF-8');
+			$safe_amount = htmlspecialchars((string)($trxData['amount'] ?? ''), ENT_QUOTES, 'UTF-8');
+			$safe_date = htmlspecialchars((string)($trxData['date'] ?? ''), ENT_QUOTES, 'UTF-8');
+			$safe_coin = htmlspecialchars((string)$order_info['coin_symbol'], ENT_QUOTES, 'UTF-8');
+			$transaction = '<a href="' . $safe_url . '" target="_blank" rel="noopener noreferrer">' . $safe_txid . '</a> - ' . $safe_amount . ' ' . $safe_coin . '<br />Date : ' . $safe_date . '<br /><br />';
 
 			$order_url = $this->buildInvoiceDetailUrl($order_info);
 
@@ -572,4 +702,14 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			}
 		}
 	}
+
+	private function sanitizeExplorerUrl(string $url): string
+	{
+		$url = trim($url);
+		if ($url === '' || !preg_match('#^https?://#i', $url)) {
+			return '#';
+		}
+		return htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
+	}
+
 }

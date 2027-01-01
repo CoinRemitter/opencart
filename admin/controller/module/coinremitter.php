@@ -131,7 +131,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			curl_setopt($curl, CURLOPT_HEADER, false);
 			curl_setopt($curl, CURLINFO_HEADER_OUT, true);
 			curl_setopt($curl, CURLOPT_USERAGENT, $this->request->server['HTTP_USER_AGENT']);
-			curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, true);
+			curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, 2);
 			curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, true);
 			curl_setopt($curl, CURLOPT_FORBID_REUSE, false);
 			curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
@@ -172,7 +172,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			curl_setopt($curl, CURLOPT_HEADER, false);
 			curl_setopt($curl, CURLINFO_HEADER_OUT, true);
 			curl_setopt($curl, CURLOPT_USERAGENT, $this->request->server['HTTP_USER_AGENT']);
-			curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, true);
+			curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, 2);
 			curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, true);
 			curl_setopt($curl, CURLOPT_FORBID_REUSE, false);
 			curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
@@ -458,7 +458,7 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 				$minimumInvFiatAmount = $this->currency->convert($result['minimum_invoice_amount'], $result['base_fiat_symbol'], $baseFiatCurrency);
 				$this->model_extension_coinremitter_module_coinremitter->updateWalletMinInvRate($result['id'],array('minimum_invoice_amount' => $minimumInvFiatAmount, 'base_fiat_symbol' => $baseFiatCurrency));
 			}
-			$result['password'] = $obj_curl->decrypt($result['password']);
+			$result['password'] = $obj_curl->decrypt($result['password'], true);
 			$ccRes = $this->checkCredentials($result);
 			if ($ccRes) {
 				if ($ccRes['balance'] > 0) {
@@ -604,7 +604,9 @@ class Coinremitter extends \Opencart\System\Engine\Controller
 			$obj_curl = $this->model_extension_coinremitter_payment_coinremitter_api->get_instance($this->registry);
 
 			$wallet_info = $this->model_extension_coinremitter_module_coinremitter->getWallet($this->request->get['id']);
-			$wallet_info['password'] = $obj_curl->decrypt($wallet_info['password']);
+			if (!empty($wallet_info)) {
+				$wallet_info['password'] = $obj_curl->decrypt($wallet_info['password'], true);
+			}
 		}
 		$data['user_token'] = $this->session->data['user_token'];
 

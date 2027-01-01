@@ -104,50 +104,74 @@ class Coinremitter extends \Opencart\System\Engine\Model
         try {
             $this->ensureAccessNonceColumn();
 
+            $this->load->model('extension/coinremitter/payment/coinremitter_api');
+            $api = $this->model_extension_coinremitter_payment_coinremitter_api->get_instance($this->registry);
+
             $table_name = DB_PREFIX . 'coinremitter_orders';
-            $query = $this->db->query("SELECT `id`, `order_id` FROM `" . $table_name . "` WHERE `access_nonce` IS NULL OR `access_nonce` = ''");
-            if (!$query || !$query->num_rows) {
-                return;
+            $query = $this->db->query("SELECT `id`, `order_id` FROM `" . $table_name . "` WHERE `access_nonce` IS NULL OR `access_nonce` = '' OR CHAR_LENGTH(`access_nonce`) < 32");
+            if ($query && $query->num_rows) {
+                foreach ($query->rows as $row) {
+                    $nonce = bin2hex(random_bytes(16));
+                    $this->db->query("UPDATE `" . $table_name . "` SET `access_nonce` = '" . $this->db->escape($nonce) . "' WHERE `id` = '" . (int)$row['id'] . "'");
+                    $enc_order_id = $api->encrypt((string)$row['order_id']);
+                    $this->appendNonceToOrderHistory((int)$row['order_id'], $nonce, $enc_order_id !== false ? $enc_order_id : '');
+                }
+
+                if (isset($this->cache)) {
+                    $this->cache->delete('coinremitter_orders');
+                }
             }
 
-            foreach ($query->rows as $row) {
-                $nonce = bin2hex(random_bytes(3));
-                $this->db->query("UPDATE `" . $table_name . "` SET `access_nonce` = '" . $this->db->escape($nonce) . "' WHERE `id` = '" . (int)$row['id'] . "'");
-                $this->appendNonceToOrderHistory((int)$row['order_id'], $nonce);
-            }
-
-            if (isset($this->cache)) {
-                $this->cache->delete('coinremitter_orders');
+            // Upgrade any remaining pre-crv3 order_id links in order_history (e.g. if nonce was already rotated)
+            $history_table = DB_PREFIX . 'order_history';
+            $legacy_histories = $this->db->query("SELECT DISTINCT `order_id` FROM `" . $history_table . "` WHERE `comment` LIKE '%coinremitter_invoice%' AND `comment` LIKE '%order_id=%' AND `comment` NOT LIKE '%order_id=crv3%'");
+            if ($legacy_histories && $legacy_histories->num_rows) {
+                foreach ($legacy_histories->rows as $hrow) {
+                    $oid = (int)$hrow['order_id'];
+                    if ($oid <= 0) {
+                        continue;
+                    }
+                    $enc_order_id = $api->encrypt((string)$oid);
+                    if ($enc_order_id !== false) {
+                        $this->appendNonceToOrderHistory($oid, '', $enc_order_id);
+                    }
+                }
             }
         } catch (\Throwable $e) {}
     }
 
-    private function appendNonceToOrderHistory(int $order_id, string $nonce): void
+    private function appendNonceToOrderHistory(int $order_id, string $nonce, string $enc_order_id = ''): void
     {
-        if ($order_id <= 0 || $nonce === '') {
+        if ($order_id <= 0 || ($nonce === '' && $enc_order_id === '')) {
             return;
         }
 
         $history_table = DB_PREFIX . 'order_history';
-        $histories = $this->db->query("SELECT `order_history_id`, `comment` FROM `" . $history_table . "` WHERE `order_id` = '" . (int)$order_id . "' AND `comment` LIKE '%coinremitter_invoice|detail%' AND `comment` NOT LIKE '%nonce=%'");
+        $histories = $this->db->query("SELECT `order_history_id`, `comment` FROM `" . $history_table . "` WHERE `order_id` = '" . (int)$order_id . "' AND `comment` LIKE '%coinremitter_invoice%'");
         if (!$histories || !$histories->num_rows) {
             return;
         }
 
         foreach ($histories->rows as $history) {
             $updated_comment = preg_replace_callback(
-                '/(href=["\'][^"\']*coinremitter_invoice\|detail[^"\']*)(["\'])/i',
-                function (array $matches) use ($nonce): string {
+                '/(href=["\'][^"\']*coinremitter_invoice(?:%7C|\||\.)detail[^"\']*)(["\'])/i',
+                function (array $matches) use ($nonce, $enc_order_id): string {
                     $url = $matches[1];
-                    if (stripos($url, 'nonce=') !== false) {
-                        return $matches[0];
+                    if ($enc_order_id !== '' && preg_match('/([?&]|&amp;)order_id=(?!crv3(?::|%3A))[^&"\']*/i', $url)) {
+                        $url = preg_replace('/([?&]|&amp;)order_id=[^&"\']*/i', '${1}order_id=' . urlencode($enc_order_id), $url);
                     }
-                    $sep = (strpos($url, '&amp;') !== false) ? '&amp;' : '&';
-                    return $url . $sep . 'nonce=' . rawurlencode($nonce) . $matches[2];
+                    if ($nonce !== '') {
+                        if (stripos($url, 'nonce=') !== false) {
+                            $url = preg_replace('/([?&]|&amp;)nonce=[^&"\']*/i', '${1}nonce=' . rawurlencode($nonce), $url);
+                        } else {
+                            $sep = (strpos($url, '&amp;') !== false) ? '&amp;' : '&';
+                            $url .= $sep . 'nonce=' . rawurlencode($nonce);
+                        }
+                    }
+                    return $url . $matches[2];
                 },
                 (string)$history['comment']
             );
-
             if ($updated_comment !== null && $updated_comment !== $history['comment']) {
                 $this->db->query("UPDATE `" . $history_table . "` SET `comment` = '" . $this->db->escape($updated_comment) . "' WHERE `order_history_id` = '" . (int)$history['order_history_id'] . "'");
             }
@@ -158,7 +182,7 @@ class Coinremitter extends \Opencart\System\Engine\Model
     {
         try {
             $table_name = DB_PREFIX . 'coinremitter_wallets';
-            $query = $this->db->query("SELECT `id`, `password` FROM `" . $table_name . "` WHERE `password` NOT LIKE 'crv2:%' AND `password` != ''");
+            $query = $this->db->query("SELECT `id`, `password` FROM `" . $table_name . "` WHERE `password` NOT LIKE 'crv3:%' AND `password` != ''");
             if ($query && $query->num_rows) {
                 $this->load->model('extension/coinremitter/payment/coinremitter_api');
                 $api = $this->model_extension_coinremitter_payment_coinremitter_api->get_instance($this->registry);
@@ -166,13 +190,14 @@ class Coinremitter extends \Opencart\System\Engine\Model
                 foreach ($query->rows as $row) {
                     $raw_password = $row['password'];
                     $val = (strpos($raw_password, '%') !== false) ? rawurldecode($raw_password) : $raw_password;
-                    if (strpos($val, 'crv2:') === 0) {
+                    if (strpos($val, 'crv3:') === 0) {
                         continue;
                     }
 
-                    $plain = openssl_decrypt($val, $api->ciphering, $api->get_encryption_key(), $api->options, $api->encryption_iv);
-                    if ($plain === false || $plain === '') {
-                        $plain = openssl_decrypt($val, $api->ciphering, $api->skey, $api->options, $api->encryption_iv);
+                    if (strpos($val, 'crv2:') === 0) {
+                        $plain = $api->decrypt($val, true);
+                    } else {
+                        $plain = openssl_decrypt($val, $api->ciphering, $api->get_encryption_key(), $api->options, $api->encryption_iv);
                     }
 
                     if ($plain !== false && $plain !== '') {
@@ -196,5 +221,19 @@ class Coinremitter extends \Opencart\System\Engine\Model
         $this->db->query("DROP TABLE IF EXISTS `" . DB_PREFIX . "coinremitter_order`;");
         $this->db->query("DROP TABLE IF EXISTS `" . DB_PREFIX . "coinremitter_payment`;");
 		$this->db->query("DROP TABLE IF EXISTS `" . DB_PREFIX . "coinremitter_webhook`;");
+    }
+
+    private function logger(string $message, array $context = []): void
+    {
+        try {
+            $logger = new \Opencart\System\Library\Log('logger.log');
+            $line = '[CoinRemitter Webhook] ' . $message;
+            if (!empty($context)) {
+                $line .= ' | ' . json_encode($context);
+            }
+            $logger->write($line);
+        } catch (\Throwable $e) {
+            // Do not let logging failures interrupt webhook processing
+        }
     }
 }
